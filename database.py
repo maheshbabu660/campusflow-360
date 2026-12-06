@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import math
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any, Iterator
+
+from migrations import ACADEMIC_SCHEMA_VERSION
 
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "students.db"
@@ -204,6 +207,19 @@ def _student_operational_fields(student: dict[str, Any]) -> tuple[str, float]:
     return status, fee_due
 
 
+def _department_id_for(connection: sqlite3.Connection, department: str) -> int | None:
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(students)")}
+    if "department_id" not in columns:
+        return None
+    normalized = unicodedata.normalize("NFKC", department.strip()).casefold()
+    row = connection.execute(
+        "SELECT department_id FROM departments WHERE normalized_name=?", (normalized,)
+    ).fetchone()
+    if row is None:
+        raise ValueError("Choose a configured department before saving the student.")
+    return int(row["department_id"])
+
+
 def list_students(
     db_path: str | Path | None = None,
     search: str = "",
@@ -240,11 +256,21 @@ def get_student(student_id: str, db_path: str | Path | None = None) -> dict[str,
 def add_student(student: dict[str, Any], db_path: str | Path | None = None) -> None:
     status, fee_due = _student_operational_fields(student)
     with _connect(db_path) as connection:
-        connection.execute(
-            "INSERT INTO students (student_id, name, email, department, marks, status, fee_due) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (student["student_id"], student["name"], student["email"], student["department"],
-             student["marks"], status, fee_due),
-        )
+        department_id = _department_id_for(connection, student["department"])
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(students)")}
+        if "department_id" in columns:
+            connection.execute(
+                "INSERT INTO students (student_id, name, email, department, department_id, marks, status, fee_due) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (student["student_id"], student["name"], student["email"], student["department"],
+                 department_id, student["marks"], status, fee_due),
+            )
+        else:
+            connection.execute(
+                "INSERT INTO students (student_id, name, email, department, marks, status, fee_due) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (student["student_id"], student["name"], student["email"], student["department"],
+                 student["marks"], status, fee_due),
+            )
         _log_activity(connection, "Student added", f"{student['name']} ({student['student_id']}) was registered")
 
 
@@ -252,12 +278,38 @@ def add_students_if_missing(students: list[dict[str, Any]], db_path: str | Path 
     """Insert sample records only when neither their ID nor email already exists."""
     inserted = 0
     with _connect(db_path) as connection:
+        student_columns = {row["name"] for row in connection.execute("PRAGMA table_info(students)")}
+        has_academic_departments = "department_id" in student_columns
         for student in students:
-            cursor = connection.execute(
-                """INSERT INTO students (student_id, name, email, department, marks)
-                   VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
-                (student["student_id"], student["name"], student["email"], student["department"], student["marks"]),
-            )
+            if has_academic_departments:
+                existing = connection.execute(
+                    "SELECT 1 FROM students WHERE student_id=? OR email=? COLLATE NOCASE",
+                    (student["student_id"], student["email"]),
+                ).fetchone()
+                if existing:
+                    continue
+                clean_department = student["department"].strip()
+                normalized = unicodedata.normalize("NFKC", clean_department).casefold()
+                connection.execute(
+                    "INSERT INTO departments (name, normalized_name) VALUES (?, ?) "
+                    "ON CONFLICT(normalized_name) DO NOTHING",
+                    (clean_department, normalized),
+                )
+                department_id = connection.execute(
+                    "SELECT department_id FROM departments WHERE normalized_name=?", (normalized,)
+                ).fetchone()[0]
+                cursor = connection.execute(
+                    """INSERT INTO students (student_id, name, email, department, department_id, marks)
+                       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    (student["student_id"], student["name"], student["email"], clean_department,
+                     department_id, student["marks"]),
+                )
+            else:
+                cursor = connection.execute(
+                    """INSERT INTO students (student_id, name, email, department, marks)
+                       VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                    (student["student_id"], student["name"], student["email"], student["department"], student["marks"]),
+                )
             inserted += cursor.rowcount
             if cursor.rowcount:
                 _log_activity(connection, "Student added", f"{student['name']} ({student['student_id']}) was registered")
@@ -267,11 +319,20 @@ def add_students_if_missing(students: list[dict[str, Any]], db_path: str | Path 
 def update_student(student_id: str, student: dict[str, Any], db_path: str | Path | None = None) -> None:
     status, fee_due = _student_operational_fields(student)
     with _connect(db_path) as connection:
-        cursor = connection.execute(
-            "UPDATE students SET name=?, email=?, department=?, marks=?, status=?, fee_due=? WHERE student_id=?",
-            (student["name"], student["email"], student["department"], student["marks"],
-             status, fee_due, student_id),
-        )
+        department_id = _department_id_for(connection, student["department"])
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(students)")}
+        if "department_id" in columns:
+            cursor = connection.execute(
+                "UPDATE students SET name=?, email=?, department=?, department_id=?, marks=?, status=?, fee_due=? WHERE student_id=?",
+                (student["name"], student["email"], student["department"], department_id, student["marks"],
+                 status, fee_due, student_id),
+            )
+        else:
+            cursor = connection.execute(
+                "UPDATE students SET name=?, email=?, department=?, marks=?, status=?, fee_due=? WHERE student_id=?",
+                (student["name"], student["email"], student["department"], student["marks"],
+                 status, fee_due, student_id),
+            )
         if cursor.rowcount == 0:
             raise ValueError(f"Student {student_id} was not found.")
         _log_activity(connection, "Student updated", f"{student['name']} ({student_id}) details were updated")
@@ -485,6 +546,310 @@ def list_attendance(attendance_date: str, db_path: str | Path | None = None) -> 
             """SELECT s.student_id, s.name, s.department, a.status FROM students s
                LEFT JOIN attendance a ON a.student_id=s.student_id AND a.attendance_date=?
                WHERE s.status='Active' ORDER BY s.name COLLATE NOCASE""", (attendance_date,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def academic_schema_ready(db_path: str | Path | None = None) -> bool:
+    """Return whether the explicit Phase 2 academic migration is installed."""
+    with _connect(db_path) as connection:
+        table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+        ).fetchone()
+        if not table:
+            return False
+        return connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version=?", (ACADEMIC_SCHEMA_VERSION,)
+        ).fetchone() is not None
+
+
+def _require_academic_schema(connection: sqlite3.Connection) -> None:
+    migrated = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone()
+    if not migrated or not connection.execute(
+        "SELECT 1 FROM schema_migrations WHERE version=?", (ACADEMIC_SCHEMA_VERSION,)
+    ).fetchone():
+        raise RuntimeError("Academic tables are not available. Run the copy-based database migration first.")
+
+
+def _clean_required_text(value: Any, label: str, maximum: int = 120) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be text.")
+    clean = value.strip()
+    if not clean:
+        raise ValueError(f"{label} is required.")
+    if len(clean) > maximum:
+        raise ValueError(f"{label} must be {maximum} characters or fewer.")
+    return clean
+
+
+def list_academic_departments(db_path: str | Path | None = None, active_only: bool = False) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        where = "WHERE is_active=1" if active_only else ""
+        rows = connection.execute(
+            f"SELECT department_id, department_code, name, is_active FROM departments {where} ORDER BY name COLLATE NOCASE"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_department(name: str, code: str = "", db_path: str | Path | None = None) -> int:
+    clean_name = _clean_required_text(name, "Department name")
+    clean_code = code.strip().upper() if isinstance(code, str) else ""
+    if len(clean_code) > 24:
+        raise ValueError("Department code must be 24 characters or fewer.")
+    normalized = unicodedata.normalize("NFKC", clean_name).casefold()
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        cursor = connection.execute(
+            "INSERT INTO departments (department_code, name, normalized_name) VALUES (?, ?, ?)",
+            (clean_code or None, clean_name, normalized),
+        )
+        _log_activity(connection, "Department created", f"Department {clean_name} was added")
+        return int(cursor.lastrowid)
+
+
+def list_courses(db_path: str | Path | None = None, active_only: bool = False) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        where = "WHERE c.is_active=1 AND d.is_active=1" if active_only else ""
+        rows = connection.execute(
+            "SELECT c.course_id, c.department_id, d.name AS department, c.course_code, c.name, "
+            "c.duration_semesters, c.is_active FROM courses c JOIN departments d USING(department_id) "
+            f"{where} ORDER BY d.name COLLATE NOCASE, c.name COLLATE NOCASE"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_course(
+    department_id: int, course_code: str, name: str, duration_semesters: int | None = None,
+    db_path: str | Path | None = None,
+) -> int:
+    clean_code = _clean_required_text(course_code, "Course code", 32).upper()
+    clean_name = _clean_required_text(name, "Course name")
+    if duration_semesters is not None and int(duration_semesters) < 1:
+        raise ValueError("Course duration must be at least one semester.")
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        cursor = connection.execute(
+            "INSERT INTO courses (department_id, course_code, name, duration_semesters) VALUES (?, ?, ?, ?)",
+            (int(department_id), clean_code, clean_name, int(duration_semesters) if duration_semesters is not None else None),
+        )
+        _log_activity(connection, "Course created", f"Course {clean_code} was added")
+        return int(cursor.lastrowid)
+
+
+def list_semesters(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        rows = connection.execute(
+            "SELECT semester_id, academic_year, term_number, label, start_date, end_date "
+            "FROM semesters ORDER BY academic_year DESC, term_number"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_semester(
+    academic_year: str, term_number: int, label: str, start_date: str, end_date: str,
+    db_path: str | Path | None = None,
+) -> int:
+    academic_year = _clean_required_text(academic_year, "Academic year", 20)
+    label = _clean_required_text(label, "Semester label", 60)
+    start_date = date.fromisoformat(start_date).isoformat()
+    end_date = date.fromisoformat(end_date).isoformat()
+    if int(term_number) < 1:
+        raise ValueError("Term number must be at least one.")
+    if end_date < start_date:
+        raise ValueError("Semester end date must be on or after its start date.")
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        cursor = connection.execute(
+            "INSERT INTO semesters (academic_year, term_number, label, start_date, end_date) VALUES (?, ?, ?, ?, ?)",
+            (academic_year, int(term_number), label, start_date, end_date),
+        )
+        _log_activity(connection, "Semester created", f"{academic_year} {label} was added")
+        return int(cursor.lastrowid)
+
+
+def list_subjects(
+    course_id: int | None = None, db_path: str | Path | None = None, active_only: bool = False
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    parameters: list[Any] = []
+    if course_id is not None:
+        clauses.append("s.course_id=?")
+        parameters.append(course_id)
+    if active_only:
+        clauses.append("s.is_active=1 AND c.is_active=1")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        rows = connection.execute(
+            "SELECT s.subject_id, s.course_id, c.course_code, s.subject_code, s.name, s.credits, s.is_active "
+            "FROM subjects s JOIN courses c USING(course_id)" + where +
+            " ORDER BY c.course_code, s.subject_code", parameters,
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_subject(
+    course_id: int, subject_code: str, name: str, credits: float,
+    db_path: str | Path | None = None,
+) -> int:
+    code = _clean_required_text(subject_code, "Subject code", 32).upper()
+    clean_name = _clean_required_text(name, "Subject name")
+    try:
+        credits = float(credits)
+    except (TypeError, ValueError):
+        raise ValueError("Credits must be a positive number.") from None
+    if not math.isfinite(credits) or credits <= 0:
+        raise ValueError("Credits must be a positive number.")
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        cursor = connection.execute(
+            "INSERT INTO subjects (course_id, subject_code, name, credits) VALUES (?, ?, ?, ?)",
+            (int(course_id), code, clean_name, credits),
+        )
+        _log_activity(connection, "Subject created", f"Subject {code} was added")
+        return int(cursor.lastrowid)
+
+
+def create_student_enrollment(
+    student_id: str, course_id: int, semester_id: int, enrolled_on: str,
+    status: str = "Enrolled", db_path: str | Path | None = None,
+) -> int:
+    student_id = _clean_required_text(student_id, "Student ID", 32)
+    enrolled_on = date.fromisoformat(enrolled_on).isoformat()
+    if status not in {"Enrolled", "Completed", "Withdrawn"}:
+        raise ValueError("Enrollment status must be Enrolled, Completed, or Withdrawn.")
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        cursor = connection.execute(
+            "INSERT INTO student_enrollments (student_id, course_id, semester_id, enrolled_on, status) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (student_id, int(course_id), int(semester_id), enrolled_on, status),
+        )
+        student = connection.execute("SELECT name FROM students WHERE student_id=?", (student_id,)).fetchone()
+        _log_activity(connection, "Student enrolled", f"{student['name']} ({student_id}) was enrolled")
+        return int(cursor.lastrowid)
+
+
+def list_student_enrollments(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        rows = connection.execute(
+            "SELECT e.enrollment_id, e.student_id, s.name AS student_name, e.course_id, c.course_code, "
+            "c.name AS course_name, e.semester_id, sem.academic_year, sem.label AS semester_label, "
+            "e.enrolled_on, e.status FROM student_enrollments e JOIN students s USING(student_id) "
+            "JOIN courses c USING(course_id) JOIN semesters sem USING(semester_id) "
+            "ORDER BY sem.academic_year DESC, sem.term_number, s.name COLLATE NOCASE"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_examination(
+    course_id: int, subject_id: int, semester_id: int, exam_type: str, name: str,
+    exam_date: str | None, max_marks: float, weight_percent: float | None = None,
+    db_path: str | Path | None = None,
+) -> int:
+    exam_type = _clean_required_text(exam_type, "Examination type", 40)
+    name = _clean_required_text(name, "Examination name", 100)
+    exam_date = date.fromisoformat(exam_date).isoformat() if exam_date else None
+    try:
+        max_marks = float(max_marks)
+        weight_percent = float(weight_percent) if weight_percent is not None else None
+    except (TypeError, ValueError):
+        raise ValueError("Maximum marks and weight must be valid numbers.") from None
+    if not math.isfinite(max_marks) or max_marks <= 0:
+        raise ValueError("Maximum marks must be a positive number.")
+    if weight_percent is not None and (not math.isfinite(weight_percent) or not 0 <= weight_percent <= 100):
+        raise ValueError("Weight must be between 0 and 100 percent.")
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        cursor = connection.execute(
+            "INSERT INTO examinations (course_id, subject_id, semester_id, exam_type, name, exam_date, max_marks, weight_percent) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (int(course_id), int(subject_id), int(semester_id), exam_type, name, exam_date, max_marks, weight_percent),
+        )
+        _log_activity(connection, "Examination created", f"{name} was scheduled")
+        return int(cursor.lastrowid)
+
+
+def list_examinations(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        rows = connection.execute(
+            "SELECT x.exam_id, x.course_id, c.course_code, x.subject_id, sub.subject_code, "
+            "sub.name AS subject_name, x.semester_id, sem.academic_year, sem.label AS semester_label, "
+            "x.exam_type, x.name, x.exam_date, x.max_marks, x.weight_percent "
+            "FROM examinations x JOIN courses c USING(course_id) JOIN subjects sub USING(subject_id) "
+            "JOIN semesters sem USING(semester_id) ORDER BY sem.academic_year DESC, x.exam_date, sub.subject_code"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def list_enrollments_for_exam(exam_id: int, db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        rows = connection.execute(
+            "SELECT e.enrollment_id, e.student_id, s.name, e.course_id, e.semester_id "
+            "FROM examinations x JOIN student_enrollments e "
+            "ON e.course_id=x.course_id AND e.semester_id=x.semester_id "
+            "JOIN students s USING(student_id) WHERE x.exam_id=? AND e.status IN ('Enrolled', 'Completed') "
+            "ORDER BY s.name COLLATE NOCASE", (exam_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def record_student_mark(
+    enrollment_id: int, exam_id: int, marks_obtained: float,
+    entered_by_user_id: int | None = None, db_path: str | Path | None = None,
+) -> None:
+    try:
+        marks_obtained = float(marks_obtained)
+    except (TypeError, ValueError):
+        raise ValueError("Marks must be a number within the examination range.") from None
+    if not math.isfinite(marks_obtained) or marks_obtained < 0:
+        raise ValueError("Marks must be a number within the examination range.")
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        scope = connection.execute(
+            "SELECT e.course_id, e.semester_id, x.max_marks, e.student_id "
+            "FROM student_enrollments e JOIN examinations x "
+            "ON x.course_id=e.course_id AND x.semester_id=e.semester_id "
+            "WHERE e.enrollment_id=? AND x.exam_id=? AND e.status IN ('Enrolled', 'Completed')",
+            (int(enrollment_id), int(exam_id)),
+        ).fetchone()
+        if scope is None:
+            raise ValueError("The student enrollment and examination do not match.")
+        if marks_obtained > scope["max_marks"]:
+            raise ValueError("Marks cannot exceed the examination maximum.")
+        connection.execute(
+            "INSERT INTO student_marks (enrollment_id, exam_id, course_id, semester_id, marks_obtained, entered_by_user_id) "
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(enrollment_id, exam_id) DO UPDATE SET "
+            "marks_obtained=excluded.marks_obtained, entered_by_user_id=excluded.entered_by_user_id, "
+            "updated_at=CURRENT_TIMESTAMP",
+            (int(enrollment_id), int(exam_id), scope["course_id"], scope["semester_id"], marks_obtained, entered_by_user_id),
+        )
+        _log_activity(connection, "Student mark recorded", f"Mark saved for {scope['student_id']} on examination {exam_id}")
+
+
+def list_student_marks(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    with _connect(db_path) as connection:
+        _require_academic_schema(connection)
+        rows = connection.execute(
+            "SELECT m.mark_id, e.student_id, s.name AS student_name, c.course_code, "
+            "sem.academic_year, sem.label AS semester_label, sub.subject_code, sub.name AS subject_name, "
+            "x.exam_type, x.name AS examination, m.marks_obtained, x.max_marks, "
+            "ROUND(100.0*m.marks_obtained/x.max_marks, 1) AS percentage, "
+            "CASE WHEN 100.0*m.marks_obtained/x.max_marks >= 50 THEN 'Pass' ELSE 'Fail' END AS result, "
+            "m.updated_at "
+            "FROM student_marks m JOIN student_enrollments e USING(enrollment_id) "
+            "JOIN students s USING(student_id) JOIN courses c ON c.course_id=m.course_id "
+            "JOIN semesters sem ON sem.semester_id=m.semester_id JOIN examinations x USING(exam_id) "
+            "JOIN subjects sub USING(subject_id) "
+            "ORDER BY sem.academic_year DESC, s.name COLLATE NOCASE, sub.subject_code"
         ).fetchall()
     return [dict(row) for row in rows]
 

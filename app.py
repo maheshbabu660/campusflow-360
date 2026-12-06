@@ -9,12 +9,13 @@ from pathlib import Path
 
 import streamlit as st
 
+from academic_ui import render_academic_setup, render_enrollments_and_results
 from authentication import hash_password, validate_account, verify_password
 from database import (
-    academic_performance_distribution, add_student, add_students_if_missing, attendance_trend,
+    academic_performance_distribution, academic_schema_ready, add_student, add_students_if_missing, attendance_trend,
     department_distribution, delete_student, enrollment_trend, fee_trend,
     get_database_path, get_operational_stats, get_student, initialize_database, list_attendance,
-    list_departments, list_students, recent_activities, recent_payments, student_fee_balances,
+    list_academic_departments, list_departments, list_students, recent_activities, recent_payments, student_fee_balances,
     create_first_admin, create_user, get_user_by_id, get_user_for_auth, list_users,
     record_attendance, record_attendance_batch, record_fee_payment, set_user_active, set_user_role, update_student,
     top_performing_students, update_user_password, user_count,
@@ -126,14 +127,17 @@ if current_user is None:
 
 PAGES = [
     "Overview", "Student Management", "Attendance Management", "Fee Management",
-    "Academics and Grades", "Reports and Analytics", "User Management", "Settings",
+    "Academics and Grades", "Academic Setup", "Enrollments & Results",
+    "Reports and Analytics", "User Management", "Settings",
 ]
 PAGE_ICONS = [":material/dashboard:", ":material/groups:", ":material/event_available:", ":material/payments:",
-              ":material/school:", ":material/analytics:", ":material/manage_accounts:", ":material/settings:"]
+              ":material/school:", ":material/account_tree:", ":material/assignment:",
+              ":material/analytics:", ":material/manage_accounts:", ":material/settings:"]
 ROLE_PAGES = {
     "Admin": PAGES,
     "Staff": [page_name for page_name in PAGES if page_name != "User Management"],
-    "Viewer": ["Overview", "Student Management", "Academics and Grades", "Reports and Analytics", "Settings"],
+    "Viewer": ["Overview", "Student Management", "Academics and Grades", "Academic Setup",
+               "Enrollments & Results", "Reports and Analytics", "Settings"],
 }
 allowed_pages = ROLE_PAGES[current_user["role"]]
 can_write = current_user["role"] in {"Admin", "Staff"}
@@ -142,7 +146,11 @@ with st.sidebar:
     st.markdown('<div class="brand-mark"><span class="brand-icon">CF</span>CampusFlow</div>', unsafe_allow_html=True)
     st.caption("STUDENT OPERATIONS")
     st.caption(f"{current_user['name']} · {current_user['role']}")
-    page = st.radio("Navigation", allowed_pages, format_func=lambda item: f"{PAGE_ICONS[PAGES.index(item)]}  {item}", label_visibility="collapsed")
+    page = st.radio(
+        "Navigation", allowed_pages,
+        format_func=lambda item: f"{PAGE_ICONS[PAGES.index(item)]}  {item}",
+        label_visibility="collapsed", key="page_navigation",
+    )
     st.markdown("---")
     sidebar_stats = get_operational_stats()
     st.markdown(f"**{sidebar_stats['total_students']:,}** students in your workspace")
@@ -190,7 +198,24 @@ def render_student_form(existing: dict | None = None) -> None:
         name = second.text_input("Full name", value=existing["name"] if editing else "")
         email = third.text_input("Email address", value=existing["email"] if editing else "")
         fourth, fifth, sixth = st.columns(3)
-        department = fourth.text_input("Department", value=existing["department"] if editing else "")
+        if academic_schema_ready():
+            departments = list_academic_departments()
+            existing_department = existing["department"] if editing else None
+            department_options = [
+                item["name"] for item in departments
+                if item["is_active"] or item["name"] == existing_department
+            ]
+            if department_options:
+                selected_index = department_options.index(existing_department) if existing_department in department_options else 0
+                department = fourth.selectbox(
+                    "Department", department_options, index=selected_index,
+                    key=f"student_department_{existing['student_id']}" if editing else "new_student_department",
+                )
+            else:
+                fourth.text_input("Department", value="Add a department in Academic Setup first", disabled=True)
+                department = ""
+        else:
+            department = fourth.text_input("Department", value=existing["department"] if editing else "")
         marks = fifth.number_input("Marks", min_value=0.0, max_value=100.0, value=float(existing["marks"]) if editing else 0.0, step=0.5)
         fee_due = sixth.number_input("Fee due", min_value=0.0, value=float(existing.get("fee_due", 0)) if editing else 0.0, step=100.0)
         status_options = ["Active", "Inactive"]
@@ -210,6 +235,8 @@ def render_student_form(existing: dict | None = None) -> None:
                 add_student(student)
                 st.success(f"{student['name']} was added.")
             st.rerun()
+        except ValueError as error:
+            st.error(str(error))
         except sqlite3.IntegrityError:
             st.error("That student ID or email address is already in use.")
         except (sqlite3.Error, OSError) as error:
@@ -444,6 +471,20 @@ elif page == "Academics and Grades":
         st.markdown(student_table_html(records), unsafe_allow_html=True)
     else:
         st.info("Academic insights will appear when student records are added.")
+
+elif page == "Academic Setup":
+    page_heading(page, "Configure the academic reference data used by enrollments and examinations.", ":material/account_tree:")
+    if academic_schema_ready():
+        render_academic_setup(can_write)
+    else:
+        st.info("Academic tables are not installed in this database. Use migrate_database.py with a source and a new target path.")
+
+elif page == "Enrollments & Results":
+    page_heading(page, "Record verified course enrollments, examinations, and marks.", ":material/assignment:")
+    if academic_schema_ready():
+        render_enrollments_and_results(can_write, current_user["user_id"])
+    else:
+        st.info("Academic tables are not installed in this database. Use migrate_database.py with a source and a new target path.")
 
 elif page == "Reports and Analytics":
     page_heading(page, "Export the current student register and review operational totals.", ":material/analytics:")
